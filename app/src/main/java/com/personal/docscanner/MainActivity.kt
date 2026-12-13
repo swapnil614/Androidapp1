@@ -19,11 +19,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
@@ -50,31 +52,44 @@ import kotlin.coroutines.resumeWithException
 
 class MainActivity : AppCompatActivity() {
 
-    enum class ScanQuality(
+    enum class ColorMode(val label: String, val tag: String) {
+        GRAYSCALE("Grayscale Paper", "GRAY"),
+        COLOR("Color Paper", "COLOR")
+    }
+
+    enum class ImageQuality(
         val label: String,
-        val maxDimension: Int,
+        val tag: String,
+        val ocrMaxDimension: Int,
+        val pdfMaxDimension: Int,
         val jpegQuality: Int,
         val contrast: Float,
         val brightnessOffset: Float
     ) {
         COMPACT(
-            label = "Compact (~1.5–2.5 MB / 4 pages)",
-            maxDimension = 1600,
-            jpegQuality = 78,
-            contrast = 1.22f,
-            brightnessOffset = 14f
-        ),
-        BALANCED(
-            label = "Balanced / Crisp (~2.5–4.5 MB / 4 pages)",
-            maxDimension = 2000,
-            jpegQuality = 88,
-            contrast = 1.25f,
+            label = "Compact (~1.0–1.8 MB / 4p)",
+            tag = "COMPACT",
+            ocrMaxDimension = 1800,
+            pdfMaxDimension = 1350,
+            jpegQuality = 72,
+            contrast = 1.24f,
             brightnessOffset = 16f
         ),
+        BALANCED(
+            label = "Balanced (~1.8–2.8 MB / 4p)",
+            tag = "BALANCED",
+            ocrMaxDimension = 2048,
+            pdfMaxDimension = 1550,
+            jpegQuality = 78,
+            contrast = 1.25f,
+            brightnessOffset = 15f
+        ),
         HIGH(
-            label = "High Detail (~4.5–8 MB / 4 pages)",
-            maxDimension = 2480,
-            jpegQuality = 94,
+            label = "High (~2.8–4.5 MB / 4p)",
+            tag = "HIGH",
+            ocrMaxDimension = 2400,
+            pdfMaxDimension = 1850,
+            jpegQuality = 85,
             contrast = 1.18f,
             brightnessOffset = 10f
         )
@@ -86,7 +101,9 @@ class MainActivity : AppCompatActivity() {
     private val queuedPageFiles = mutableListOf<File>()
     private var lastSavedPdfFile: File? = null
     private var lastSavedPdfUri: Uri? = null
-    private var selectedQuality: ScanQuality = ScanQuality.BALANCED
+
+    private var selectedColorMode: ColorMode = ColorMode.GRAYSCALE
+    private var selectedQuality: ImageQuality = ImageQuality.BALANCED
 
     private val textRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -96,6 +113,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        setupSpinners()
 
         scannerLauncher = registerForActivityResult(
             ActivityResultContracts.StartIntentSenderForResult()
@@ -115,12 +134,6 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnScanAppend.setOnClickListener {
             startDocumentScan()
-        }
-
-        // Long-press 'Save Searchable PDF' anytime to pick image quality without changing XML
-        binding.btnSaveSearchablePdf.setOnLongClickListener {
-            showQualityPickerDialog()
-            true
         }
 
         binding.btnSaveSearchablePdf.setOnClickListener {
@@ -147,20 +160,42 @@ class MainActivity : AppCompatActivity() {
         updateQueueUi()
     }
 
-    private fun showQualityPickerDialog() {
-        val items = ScanQuality.entries.map { it.label }.toTypedArray()
-        val currentIndex = ScanQuality.entries.indexOf(selectedQuality).coerceAtLeast(0)
-
-        AlertDialog.Builder(this)
-            .setTitle("PDF Image Quality")
-            .setSingleChoiceItems(items, currentIndex) { dialog, which ->
-                selectedQuality = ScanQuality.entries[which]
+    private fun setupSpinners() {
+        val colorAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            ColorMode.entries.map { it.label }
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerColorMode.adapter = colorAdapter
+        binding.spinnerColorMode.setSelection(ColorMode.entries.indexOf(selectedColorMode).coerceAtLeast(0))
+        binding.spinnerColorMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                selectedColorMode = ColorMode.entries.getOrElse(position) { ColorMode.GRAYSCALE }
                 updateQueueUi()
-                Toast.makeText(this, "Quality set: ${selectedQuality.name}", Toast.LENGTH_SHORT).show()
-                dialog.dismiss()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        val qualityAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            ImageQuality.entries.map { it.label }
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.spinnerQuality.adapter = qualityAdapter
+        binding.spinnerQuality.setSelection(ImageQuality.entries.indexOf(selectedQuality).coerceAtLeast(0))
+        binding.spinnerQuality.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                selectedQuality = ImageQuality.entries.getOrElse(position) { ImageQuality.BALANCED }
+                updateQueueUi()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
     }
 
     private fun startDocumentScan() {
@@ -230,7 +265,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateQueueUi() {
         val count = queuedPageFiles.size
-        binding.tvPageCount.text = "Queued pages: $count • Quality: ${selectedQuality.name}"
+        binding.tvPageCount.text = "Queued pages: $count • ${selectedColorMode.tag} • ${selectedQuality.tag}"
         binding.btnSaveSearchablePdf.isEnabled = count > 0
         binding.btnClearPages.isEnabled = count > 0
     }
@@ -239,6 +274,7 @@ class MainActivity : AppCompatActivity() {
         if (queuedPageFiles.isEmpty()) return
 
         val pagesSnapshot = queuedPageFiles.toList()
+        val colorMode = selectedColorMode
         val quality = selectedQuality
 
         binding.btnScanAppend.isEnabled = false
@@ -246,12 +282,14 @@ class MainActivity : AppCompatActivity() {
         binding.btnClearPages.isEnabled = false
         binding.btnCopyText.isEnabled = false
         binding.btnSharePdf.isEnabled = false
-        binding.tvStatus.text = "Running OCR (${quality.name}) for ${pagesSnapshot.size} page(s)..."
+        binding.spinnerColorMode.isEnabled = false
+        binding.spinnerQuality.isEnabled = false
+        binding.tvStatus.text = "Running OCR (${quality.tag}, ${colorMode.tag}) for ${pagesSnapshot.size} page(s)..."
 
         lifecycleScope.launch {
             try {
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val fileName = "Searchable_Scan_${quality.name}_$timestamp.pdf"
+                val fileName = "Searchable_${colorMode.tag}_${quality.tag}_$timestamp.pdf"
 
                 val resultPair = withContext(Dispatchers.IO) {
                     val scansDir = File(filesDir, "scans").apply { mkdirs() }
@@ -261,25 +299,35 @@ class MainActivity : AppCompatActivity() {
                     val pdfDocument = PdfDocument()
                     try {
                         pagesSnapshot.forEachIndexed { pageIndex, pageFile ->
-                            val cleanBitmap = decodePlainPaperBitmap(pageFile, quality)
-                                ?: return@forEachIndexed
+                            // 1. Decode at higher resolution for accurate OCR recognition
+                            val ocrBitmap = decodePlainPaperBitmap(
+                                file = pageFile,
+                                maxDimension = quality.ocrMaxDimension,
+                                colorMode = colorMode,
+                                contrast = quality.contrast,
+                                brightnessOffset = quality.brightnessOffset
+                            ) ?: return@forEachIndexed
 
-                            // Run OCR on the clean, un-recompressed bitmap so small text isn't lost
-                            val visionText = recognizeTextSuspend(InputImage.fromBitmap(cleanBitmap, 0))
+                            val visionText = recognizeTextSuspend(InputImage.fromBitmap(ocrBitmap, 0))
                             if (ocrBuilder.isNotEmpty()) ocrBuilder.append("\n\n")
                             ocrBuilder.append("--- Page ${pageIndex + 1} ---\n")
                             ocrBuilder.append(visionText.text.trim())
 
-                            val embedBitmap = compressForEmbedding(cleanBitmap, quality.jpegQuality)
-                            cleanBitmap.recycle()
+                            // 2. Downscale + JPEG-compress a separate copy for a compact PDF (<3 MB for 4 pages)
+                            val pdfBitmap = resizeAndCompressForPdf(
+                                source = ocrBitmap,
+                                pdfMaxDimension = quality.pdfMaxDimension,
+                                jpegQuality = quality.jpegQuality
+                            )
+                            ocrBitmap.recycle()
 
                             addSearchablePageToDocument(
                                 document = pdfDocument,
                                 pageNumber = pageIndex + 1,
-                                bitmap = embedBitmap,
+                                bitmap = pdfBitmap,
                                 visionText = visionText
                             )
-                            embedBitmap.recycle()
+                            pdfBitmap.recycle()
                         }
 
                         FileOutputStream(outPdfFile).use { fos ->
@@ -290,27 +338,42 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val downloadsUri = savePdfToDownloads(outPdfFile, fileName)
-                    Pair(outPdfFile to downloadsUri, ocrBuilder.toString())
+                    val sizeKb = outPdfFile.length() / 1024.0
+                    Triple(outPdfFile to downloadsUri, ocrBuilder.toString(), sizeKb)
                 }
 
                 lastSavedPdfFile = resultPair.first.first
                 lastSavedPdfUri = resultPair.first.second
                 val extractedText = resultPair.second
+                val sizeMb = resultPair.third / 1024.0
 
                 binding.etOcrText.setText(extractedText)
                 binding.btnCopyText.isEnabled = extractedText.isNotBlank()
                 binding.btnSharePdf.isEnabled = lastSavedPdfFile != null || lastSavedPdfUri != null
-                binding.tvStatus.text = "Saved $fileName (${quality.name}) in Downloads."
+                binding.tvStatus.text = String.format(
+                    Locale.US,
+                    "Saved %s (%.2f MB) in Downloads.",
+                    fileName,
+                    sizeMb
+                )
             } catch (e: Exception) {
                 binding.tvStatus.text = "PDF build error: ${e.localizedMessage ?: e.javaClass.simpleName}"
             } finally {
                 binding.btnScanAppend.isEnabled = true
+                binding.spinnerColorMode.isEnabled = true
+                binding.spinnerQuality.isEnabled = true
                 updateQueueUi()
             }
         }
     }
 
-    private fun decodePlainPaperBitmap(file: File, quality: ScanQuality): Bitmap? {
+    private fun decodePlainPaperBitmap(
+        file: File,
+        maxDimension: Int,
+        colorMode: ColorMode,
+        contrast: Float,
+        brightnessOffset: Float
+    ): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val width = bounds.outWidth
@@ -318,7 +381,7 @@ class MainActivity : AppCompatActivity() {
         if (width <= 0 || height <= 0) return null
 
         var sampleSize = 1
-        while (width / sampleSize > quality.maxDimension || height / sampleSize > quality.maxDimension) {
+        while (width / sampleSize > maxDimension || height / sampleSize > maxDimension) {
             sampleSize *= 2
         }
 
@@ -329,8 +392,8 @@ class MainActivity : AppCompatActivity() {
         val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOptions) ?: return null
 
         val largestSide = maxOf(decoded.width, decoded.height)
-        val scaled = if (largestSide > quality.maxDimension) {
-            val ratio = quality.maxDimension.toFloat() / largestSide.toFloat()
+        val scaled = if (largestSide > maxDimension) {
+            val ratio = maxDimension.toFloat() / largestSide.toFloat()
             val targetW = (decoded.width * ratio).toInt().coerceAtLeast(1)
             val targetH = (decoded.height * ratio).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
@@ -340,13 +403,19 @@ class MainActivity : AppCompatActivity() {
             decoded
         }
 
-        val paperBitmap = toPlainPaperBitmap(scaled, quality.contrast, quality.brightnessOffset)
-        if (paperBitmap != scaled) scaled.recycle()
-        return paperBitmap
+        val processed = applyPlainPaperFilter(
+            source = scaled,
+            colorMode = colorMode,
+            contrast = contrast,
+            brightnessOffset = brightnessOffset
+        )
+        if (processed != scaled) scaled.recycle()
+        return processed
     }
 
-    private fun toPlainPaperBitmap(
+    private fun applyPlainPaperFilter(
         source: Bitmap,
+        colorMode: ColorMode,
         contrast: Float,
         brightnessOffset: Float
     ): Bitmap {
@@ -354,7 +423,7 @@ class MainActivity : AppCompatActivity() {
         val canvas = Canvas(result)
         canvas.drawColor(Color.WHITE)
 
-        val matrix = ColorMatrix(
+        val paperMatrix = ColorMatrix(
             floatArrayOf(
                 contrast, 0f, 0f, 0f, brightnessOffset,
                 0f, contrast, 0f, 0f, brightnessOffset,
@@ -363,18 +432,44 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
+        val combinedMatrix = ColorMatrix().apply {
+            postConcat(paperMatrix)
+            if (colorMode == ColorMode.GRAYSCALE) {
+                val grayMatrix = ColorMatrix().apply { setSaturation(0f) }
+                postConcat(grayMatrix)
+            }
+        }
+
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            colorFilter = ColorMatrixColorFilter(matrix)
+            colorFilter = ColorMatrixColorFilter(combinedMatrix)
         }
         canvas.drawBitmap(source, 0f, 0f, paint)
         return result
     }
 
-    private fun compressForEmbedding(source: Bitmap, jpegQuality: Int): Bitmap {
+    private fun resizeAndCompressForPdf(
+        source: Bitmap,
+        pdfMaxDimension: Int,
+        jpegQuality: Int
+    ): Bitmap {
+        val largestSide = maxOf(source.width, source.height)
+        val targetBitmap = if (largestSide > pdfMaxDimension) {
+            val ratio = pdfMaxDimension.toFloat() / largestSide.toFloat()
+            val targetW = (source.width * ratio).toInt().coerceAtLeast(1)
+            val targetH = (source.height * ratio).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(source, targetW, targetH, true)
+        } else {
+            source
+        }
+
         val jpegBytes = ByteArrayOutputStream().use { out ->
-            source.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+            targetBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
             out.toByteArray()
         }
+        if (targetBitmap != source) {
+            targetBitmap.recycle()
+        }
+
         return BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
     }
 
