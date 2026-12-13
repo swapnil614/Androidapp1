@@ -18,18 +18,45 @@
             android:textStyle="bold" />
 
         <TextView
+            android:id="@+id/tvPageCount"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="Auto-framing multi-page scan, PDF export, and unlimited offline OCR"
-            android:textSize="14sp" />
+            android:text="Queued pages: 0"
+            android:textSize="14sp"
+            android:textStyle="bold" />
 
         <Button
-            android:id="@+id/btnScanDocument"
+            android:id="@+id/btnScanAppend"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="Scan Document (Multi-Page)" />
+            android:layout_marginTop="14dp"
+            android:text="Scan / Append Pages" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnSaveSearchablePdf"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="2"
+                android:enabled="false"
+                android:text="Save Searchable PDF" />
+
+            <Button
+                android:id="@+id/btnClearPages"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:enabled="false"
+                android:text="Clear" />
+        </LinearLayout>
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -61,7 +88,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="Tap 'Scan Document' to start. You can add multiple pages before saving."
+            android:text="Tap 'Scan / Append Pages' to capture pages. You can scan more times to append before saving."
             android:textSize="13sp" />
 
         <TextView
@@ -75,10 +102,10 @@
         <EditText
             android:id="@+id/etOcrText"
             android:layout_width="match_parent"
-            android:layout_height="340dp"
+            android:layout_height="320dp"
             android:layout_marginTop="8dp"
             android:gravity="top|start"
-            android:hint="Scanned text will appear here..."
+            android:hint="Recognized text will appear here after saving..."
             android:inputType="textMultiLine"
             android:padding="12dp"
             android:scrollbars="vertical" />
