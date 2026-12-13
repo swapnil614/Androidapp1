@@ -9,6 +9,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.pdf.PdfDocument
@@ -36,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -202,8 +205,11 @@ class MainActivity : AppCompatActivity() {
                     val pdfDocument = PdfDocument()
                     try {
                         pagesSnapshot.forEachIndexed { pageIndex, pageFile ->
-                            val bitmap = decodeDownsampledBitmap(pageFile, maxDimension = 1800)
-                                ?: return@forEachIndexed
+                            val bitmap = decodeDownsampledBitmap(
+                                file = pageFile,
+                                maxDimension = 1400,
+                                jpegQuality = 70
+                            ) ?: return@forEachIndexed
 
                             val visionText = recognizeTextSuspend(InputImage.fromBitmap(bitmap, 0))
                             if (ocrBuilder.isNotEmpty()) ocrBuilder.append("\n\n")
@@ -247,7 +253,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun decodeDownsampledBitmap(file: File, maxDimension: Int): Bitmap? {
+    private fun decodeDownsampledBitmap(
+        file: File,
+        maxDimension: Int = 1400,
+        jpegQuality: Int = 70
+    ): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val width = bounds.outWidth
@@ -263,7 +273,53 @@ class MainActivity : AppCompatActivity() {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOptions) ?: return null
+
+        val largestSide = maxOf(decoded.width, decoded.height)
+        val scaled = if (largestSide > maxDimension) {
+            val ratio = maxDimension.toFloat() / largestSide.toFloat()
+            val targetW = (decoded.width * ratio).toInt().coerceAtLeast(1)
+            val targetH = (decoded.height * ratio).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                if (it != decoded) decoded.recycle()
+            }
+        } else {
+            decoded
+        }
+
+        val paperBitmap = toPlainPaperBitmap(scaled)
+        if (paperBitmap != scaled) scaled.recycle()
+
+        val jpegBytes = ByteArrayOutputStream().use { out ->
+            paperBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+            out.toByteArray()
+        }
+        paperBitmap.recycle()
+
+        return BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+    }
+
+    private fun toPlainPaperBitmap(source: Bitmap): Bitmap {
+        val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(result)
+        canvas.drawColor(Color.WHITE)
+
+        val contrast = 1.55f
+        val brightnessOffset = 28f
+        val matrix = ColorMatrix(
+            floatArrayOf(
+                contrast, 0f, 0f, 0f, brightnessOffset,
+                0f, contrast, 0f, 0f, brightnessOffset,
+                0f, 0f, contrast, 0f, brightnessOffset,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(matrix)
+        }
+        canvas.drawBitmap(source, 0f, 0f, paint)
+        return result
     }
 
     private fun addSearchablePageToDocument(
@@ -280,16 +336,18 @@ class MainActivity : AppCompatActivity() {
         val page = document.startPage(pageInfo)
         val canvas: Canvas = page.canvas
 
-        // 1. Draw the scanned document image
+        canvas.drawColor(Color.WHITE)
+
+        // 1. Draw the processed plain-paper document image
         val destRect = Rect(0, 0, pageWidth, pageHeight)
         canvas.drawBitmap(bitmap, null, destRect, null)
 
-        // 2. Draw invisible selectable/searchable OCR text aligned to bounding boxes
+        // 2. Draw near-invisible selectable/searchable OCR text aligned to bounding boxes
         val scaleX = pageWidth.toFloat() / bitmap.width.toFloat().coerceAtLeast(1f)
         val scaleY = pageHeight.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)
 
         val textPaint = Paint().apply {
-            color = Color.TRANSPARENT
+            color = Color.argb(1, 0, 0, 0)
             isAntiAlias = true
         }
 
@@ -307,7 +365,6 @@ class MainActivity : AppCompatActivity() {
 
                 textPaint.textSize = boxHeight * 0.85f
                 val measuredWidth = textPaint.measureText(lineText).coerceAtLeast(1f)
-                // Stretch horizontally to match the scanned line width so search highlights align
                 textPaint.textScaleX = (boxWidth / measuredWidth).coerceIn(0.4f, 2.5f)
 
                 canvas.drawText(lineText, left, bottom - (boxHeight * 0.15f), textPaint)
