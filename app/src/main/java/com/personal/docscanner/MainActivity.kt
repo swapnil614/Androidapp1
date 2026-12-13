@@ -5,6 +5,13 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +28,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.personal.docscanner.databinding.ActivityMainBinding
@@ -40,6 +48,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var scannerLauncher: ActivityResultLauncher<IntentSenderRequest>
+
+    private val queuedPageFiles = mutableListOf<File>()
     private var lastSavedPdfFile: File? = null
     private var lastSavedPdfUri: Uri? = null
 
@@ -57,18 +67,27 @@ class MainActivity : AppCompatActivity() {
         ) { result ->
             if (result.resultCode == RESULT_OK) {
                 val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
-                if (scanResult != null) {
-                    handleScanResult(scanResult)
+                val newPages = scanResult?.pages.orEmpty()
+                if (newPages.isNotEmpty()) {
+                    appendScannedPages(newPages.map { it.imageUri })
                 } else {
-                    binding.tvStatus.text = "No scan data returned."
+                    binding.tvStatus.text = "No new pages returned from scanner."
                 }
             } else {
-                binding.tvStatus.text = "Scan cancelled."
+                binding.tvStatus.text = "Scan cancelled. Existing queued pages remain kept."
             }
         }
 
-        binding.btnScanDocument.setOnClickListener {
+        binding.btnScanAppend.setOnClickListener {
             startDocumentScan()
+        }
+
+        binding.btnSaveSearchablePdf.setOnClickListener {
+            buildAndSaveSearchablePdf()
+        }
+
+        binding.btnClearPages.setOnClickListener {
+            clearQueuedPages()
         }
 
         binding.btnCopyText.setOnClickListener {
@@ -83,84 +102,219 @@ class MainActivity : AppCompatActivity() {
         binding.btnSharePdf.setOnClickListener {
             shareSavedPdf()
         }
+
+        updateQueueUi()
     }
 
     private fun startDocumentScan() {
-        // SCANNER_MODE_FULL provides auto-framing, edge detection, cropping,
-        // and multi-page scanning with no page limit when pageLimit is not capped.
         val options = GmsDocumentScannerOptions.Builder()
             .setGalleryImportAllowed(true)
-            .setResultFormats(
-                GmsDocumentScannerOptions.RESULT_FORMAT_JPEG,
-                GmsDocumentScannerOptions.RESULT_FORMAT_PDF
-            )
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
             .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
             .build()
 
-        binding.tvStatus.text = "Launching scanner..."
+        binding.tvStatus.text = "Opening scanner to capture/append pages..."
         GmsDocumentScanning.getClient(options)
             .getStartScanIntent(this)
             .addOnSuccessListener { intentSender ->
                 scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
             }
             .addOnFailureListener { e ->
-                binding.tvStatus.text = "Scanner error: ${e.localizedMessage ?: "Unsupported or Play Services busy"}"
+                binding.tvStatus.text = "Scanner launch failed: ${e.localizedMessage ?: "Check Google Play Services"}"
             }
     }
 
-    private fun handleScanResult(result: GmsDocumentScanningResult) {
-        val pages = result.pages.orEmpty()
-        val pdfUriFromScanner = result.pdf?.uri
+    private fun appendScannedPages(sourceUris: List<Uri>) {
+        binding.btnScanAppend.isEnabled = false
+        binding.btnSaveSearchablePdf.isEnabled = false
+        binding.btnClearPages.isEnabled = false
+        binding.tvStatus.text = "Appending ${sourceUris.size} page(s)..."
 
-        if (pages.isEmpty() && pdfUriFromScanner == null) {
-            binding.tvStatus.text = "No pages captured."
-            return
+        lifecycleScope.launch {
+            try {
+                val addedCount = withContext(Dispatchers.IO) {
+                    val cacheDirPages = File(cacheDir, "queued_pages").apply { mkdirs() }
+                    var count = 0
+                    sourceUris.forEachIndexed { idx, uri ->
+                        val pageFile = File(
+                            cacheDirPages,
+                            "page_${System.currentTimeMillis()}_${queuedPageFiles.size + idx + 1}.jpg"
+                        )
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(pageFile).use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                        if (pageFile.exists() && pageFile.length() > 0L) {
+                            queuedPageFiles.add(pageFile)
+                            count++
+                        }
+                    }
+                    count
+                }
+                binding.tvStatus.text = "Appended $addedCount page(s). Tap 'Scan / Append Pages' to add more or 'Save Searchable PDF' to create the PDF."
+            } catch (e: Exception) {
+                binding.tvStatus.text = "Failed to append pages: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            } finally {
+                binding.btnScanAppend.isEnabled = true
+                updateQueueUi()
+            }
         }
+    }
 
-        binding.btnScanDocument.isEnabled = false
+    private fun clearQueuedPages() {
+        queuedPageFiles.forEach { file ->
+            if (file.exists()) file.delete()
+        }
+        queuedPageFiles.clear()
+        updateQueueUi()
+        binding.tvStatus.text = "Cleared queued pages."
+    }
+
+    private fun updateQueueUi() {
+        val count = queuedPageFiles.size
+        binding.tvPageCount.text = "Queued pages: $count"
+        binding.btnSaveSearchablePdf.isEnabled = count > 0
+        binding.btnClearPages.isEnabled = count > 0
+    }
+
+    private fun buildAndSaveSearchablePdf() {
+        if (queuedPageFiles.isEmpty()) return
+
+        val pagesSnapshot = queuedPageFiles.toList()
+        binding.btnScanAppend.isEnabled = false
+        binding.btnSaveSearchablePdf.isEnabled = false
+        binding.btnClearPages.isEnabled = false
         binding.btnCopyText.isEnabled = false
         binding.btnSharePdf.isEnabled = false
-        binding.tvStatus.text = "Saving PDF and running offline OCR on ${pages.size} page(s)..."
+        binding.tvStatus.text = "Running OCR and creating searchable PDF for ${pagesSnapshot.size} page(s)..."
 
         lifecycleScope.launch {
             try {
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val fileName = "Scan_$timestamp.pdf"
+                val fileName = "Searchable_Scan_$timestamp.pdf"
 
-                val savedOutput = withContext(Dispatchers.IO) {
-                    val pdfFile = savePdfToAppStorage(pdfUriFromScanner, fileName)
-                    val mediaStoreUri = savePdfToDownloads(pdfFile, fileName)
-                    val extractedText = runOcrOnPages(pages.map { it.imageUri })
-                    Triple(pdfFile, mediaStoreUri, extractedText)
+                val resultPair = withContext(Dispatchers.IO) {
+                    val scansDir = File(filesDir, "scans").apply { mkdirs() }
+                    val outPdfFile = File(scansDir, fileName)
+                    val ocrBuilder = StringBuilder()
+
+                    val pdfDocument = PdfDocument()
+                    try {
+                        pagesSnapshot.forEachIndexed { pageIndex, pageFile ->
+                            val bitmap = decodeDownsampledBitmap(pageFile, maxDimension = 1800)
+                                ?: return@forEachIndexed
+
+                            val visionText = recognizeTextSuspend(InputImage.fromBitmap(bitmap, 0))
+                            if (ocrBuilder.isNotEmpty()) ocrBuilder.append("\n\n")
+                            ocrBuilder.append("--- Page ${pageIndex + 1} ---\n")
+                            ocrBuilder.append(visionText.text.trim())
+
+                            addSearchablePageToDocument(
+                                document = pdfDocument,
+                                pageNumber = pageIndex + 1,
+                                bitmap = bitmap,
+                                visionText = visionText
+                            )
+                            bitmap.recycle()
+                        }
+
+                        FileOutputStream(outPdfFile).use { fos ->
+                            pdfDocument.writeTo(fos)
+                        }
+                    } finally {
+                        pdfDocument.close()
+                    }
+
+                    val downloadsUri = savePdfToDownloads(outPdfFile, fileName)
+                    Pair(outPdfFile to downloadsUri, ocrBuilder.toString())
                 }
 
-                lastSavedPdfFile = savedOutput.first
-                lastSavedPdfUri = savedOutput.second
-                binding.etOcrText.setText(savedOutput.third)
+                lastSavedPdfFile = resultPair.first.first
+                lastSavedPdfUri = resultPair.first.second
+                val extractedText = resultPair.second
 
-                val pageCount = result.pdf?.pageCount ?: pages.size
-                binding.tvStatus.text = "Done! $pageCount page(s) saved as $fileName in Downloads."
-                binding.btnCopyText.isEnabled = savedOutput.third.isNotBlank()
+                binding.etOcrText.setText(extractedText)
+                binding.btnCopyText.isEnabled = extractedText.isNotBlank()
                 binding.btnSharePdf.isEnabled = lastSavedPdfFile != null || lastSavedPdfUri != null
+                binding.tvStatus.text = "Saved searchable PDF (${pagesSnapshot.size} pages) as $fileName in Downloads."
             } catch (e: Exception) {
-                binding.tvStatus.text = "Processing error: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                binding.tvStatus.text = "PDF build error: ${e.localizedMessage ?: e.javaClass.simpleName}"
             } finally {
-                binding.btnScanDocument.isEnabled = true
+                binding.btnScanAppend.isEnabled = true
+                updateQueueUi()
             }
         }
     }
 
-    private fun savePdfToAppStorage(sourceUri: Uri?, fileName: String): File {
-        val scansDir = File(filesDir, "scans").apply { mkdirs() }
-        val outFile = File(scansDir, fileName)
-        if (sourceUri != null) {
-            contentResolver.openInputStream(sourceUri)?.use { input ->
-                FileOutputStream(outFile).use { output ->
-                    input.copyTo(output)
-                }
+    private fun decodeDownsampledBitmap(file: File, maxDimension: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (width <= 0 || height <= 0) return null
+
+        var sampleSize = 1
+        while (width / sampleSize > maxDimension || height / sampleSize > maxDimension) {
+            sampleSize *= 2
+        }
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
+    }
+
+    private fun addSearchablePageToDocument(
+        document: PdfDocument,
+        pageNumber: Int,
+        bitmap: Bitmap,
+        visionText: Text
+    ) {
+        val pageWidth = 595 // Standard A4 width in PDF points (~72 dpi)
+        val aspectRatio = bitmap.height.toFloat() / bitmap.width.toFloat().coerceAtLeast(1f)
+        val pageHeight = (pageWidth * aspectRatio).toInt().coerceAtLeast(1)
+
+        val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
+        val page = document.startPage(pageInfo)
+        val canvas: Canvas = page.canvas
+
+        // 1. Draw the scanned document image
+        val destRect = Rect(0, 0, pageWidth, pageHeight)
+        canvas.drawBitmap(bitmap, null, destRect, null)
+
+        // 2. Draw invisible selectable/searchable OCR text aligned to bounding boxes
+        val scaleX = pageWidth.toFloat() / bitmap.width.toFloat().coerceAtLeast(1f)
+        val scaleY = pageHeight.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)
+
+        val textPaint = Paint().apply {
+            color = Color.TRANSPARENT
+            isAntiAlias = true
+        }
+
+        for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+                val box = line.boundingBox ?: continue
+                val lineText = line.text
+                if (lineText.isBlank()) continue
+
+                val left = box.left * scaleX
+                val top = box.top * scaleY
+                val bottom = box.bottom * scaleY
+                val boxHeight = (bottom - top).coerceAtLeast(4f)
+                val boxWidth = ((box.right - box.left) * scaleX).coerceAtLeast(4f)
+
+                textPaint.textSize = boxHeight * 0.85f
+                val measuredWidth = textPaint.measureText(lineText).coerceAtLeast(1f)
+                // Stretch horizontally to match the scanned line width so search highlights align
+                textPaint.textScaleX = (boxWidth / measuredWidth).coerceIn(0.4f, 2.5f)
+
+                canvas.drawText(lineText, left, bottom - (boxHeight * 0.15f), textPaint)
             }
         }
-        return outFile
+
+        document.finishPage(page)
     }
 
     private fun savePdfToDownloads(pdfFile: File, fileName: String): Uri? {
@@ -186,23 +340,11 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private suspend fun runOcrOnPages(pageUris: List<Uri>): String {
-        val sb = StringBuilder()
-        pageUris.forEachIndexed { index, uri ->
-            val image = InputImage.fromFilePath(this, uri)
-            val pageText = recognizeTextSuspend(image)
-            if (sb.isNotEmpty()) sb.append("\n\n")
-            sb.append("--- Page ${index + 1} ---\n")
-            sb.append(pageText.trim())
-        }
-        return sb.toString()
-    }
-
-    private suspend fun recognizeTextSuspend(image: InputImage): String =
+    private suspend fun recognizeTextSuspend(image: InputImage): Text =
         suspendCancellableCoroutine { cont ->
             textRecognizer.process(image)
                 .addOnSuccessListener { visionText ->
-                    if (cont.isActive) cont.resume(visionText.text)
+                    if (cont.isActive) cont.resume(visionText)
                 }
                 .addOnFailureListener { e ->
                     if (cont.isActive) cont.resumeWithException(e)
