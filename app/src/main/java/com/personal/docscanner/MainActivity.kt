@@ -299,7 +299,6 @@ class MainActivity : AppCompatActivity() {
                     val pdfDocument = PdfDocument()
                     try {
                         pagesSnapshot.forEachIndexed { pageIndex, pageFile ->
-                            // 1. Decode at higher resolution for accurate OCR recognition
                             val ocrBitmap = decodePlainPaperBitmap(
                                 file = pageFile,
                                 maxDimension = quality.ocrMaxDimension,
@@ -308,12 +307,14 @@ class MainActivity : AppCompatActivity() {
                                 brightnessOffset = quality.brightnessOffset
                             ) ?: return@forEachIndexed
 
+                            val ocrWidth = ocrBitmap.width
+                            val ocrHeight = ocrBitmap.height
+
                             val visionText = recognizeTextSuspend(InputImage.fromBitmap(ocrBitmap, 0))
                             if (ocrBuilder.isNotEmpty()) ocrBuilder.append("\n\n")
                             ocrBuilder.append("--- Page ${pageIndex + 1} ---\n")
                             ocrBuilder.append(visionText.text.trim())
 
-                            // 2. Downscale + JPEG-compress a separate copy for a compact PDF (<3 MB for 4 pages)
                             val pdfBitmap = resizeAndCompressForPdf(
                                 source = ocrBitmap,
                                 pdfMaxDimension = quality.pdfMaxDimension,
@@ -324,7 +325,9 @@ class MainActivity : AppCompatActivity() {
                             addSearchablePageToDocument(
                                 document = pdfDocument,
                                 pageNumber = pageIndex + 1,
-                                bitmap = pdfBitmap,
+                                pdfBitmap = pdfBitmap,
+                                ocrSourceWidth = ocrWidth,
+                                ocrSourceHeight = ocrHeight,
                                 visionText = visionText
                             )
                             pdfBitmap.recycle()
@@ -476,11 +479,13 @@ class MainActivity : AppCompatActivity() {
     private fun addSearchablePageToDocument(
         document: PdfDocument,
         pageNumber: Int,
-        bitmap: Bitmap,
+        pdfBitmap: Bitmap,
+        ocrSourceWidth: Int,
+        ocrSourceHeight: Int,
         visionText: Text
     ) {
         val pageWidth = 595 // Standard A4 width in PDF points (~72 dpi)
-        val aspectRatio = bitmap.height.toFloat() / bitmap.width.toFloat().coerceAtLeast(1f)
+        val aspectRatio = ocrSourceHeight.toFloat() / ocrSourceWidth.toFloat().coerceAtLeast(1f)
         val pageHeight = (pageWidth * aspectRatio).toInt().coerceAtLeast(1)
 
         val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
@@ -489,11 +494,13 @@ class MainActivity : AppCompatActivity() {
 
         canvas.drawColor(Color.WHITE)
 
+        // 1. Draw the visible compressed document image
         val destRect = Rect(0, 0, pageWidth, pageHeight)
-        canvas.drawBitmap(bitmap, null, destRect, null)
+        canvas.drawBitmap(pdfBitmap, null, destRect, null)
 
-        val scaleX = pageWidth.toFloat() / bitmap.width.toFloat().coerceAtLeast(1f)
-        val scaleY = pageHeight.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)
+        // 2. Map ML Kit bounding boxes directly from the OCR bitmap coordinate space to PDF points
+        val scaleX = pageWidth.toFloat() / ocrSourceWidth.toFloat().coerceAtLeast(1f)
+        val scaleY = pageHeight.toFloat() / ocrSourceHeight.toFloat().coerceAtLeast(1f)
 
         val textPaint = Paint().apply {
             color = Color.argb(1, 0, 0, 0)
@@ -502,25 +509,58 @@ class MainActivity : AppCompatActivity() {
 
         for (block in visionText.textBlocks) {
             for (line in block.lines) {
-                val box = line.boundingBox ?: continue
-                val lineText = line.text
-                if (lineText.isBlank()) continue
-
-                val left = box.left * scaleX
-                val top = box.top * scaleY
-                val bottom = box.bottom * scaleY
-                val boxHeight = (bottom - top).coerceAtLeast(4f)
-                val boxWidth = ((box.right - box.left) * scaleX).coerceAtLeast(4f)
-
-                textPaint.textSize = boxHeight * 0.85f
-                val measuredWidth = textPaint.measureText(lineText).coerceAtLeast(1f)
-                textPaint.textScaleX = (boxWidth / measuredWidth).coerceIn(0.4f, 2.5f)
-
-                canvas.drawText(lineText, left, bottom - (boxHeight * 0.15f), textPaint)
+                val words = line.elements
+                if (words.isNotEmpty()) {
+                    for (word in words) {
+                        val box = word.boundingBox ?: continue
+                        val wordText = word.text
+                        if (wordText.isBlank()) continue
+                        drawAlignedTextBox(canvas, textPaint, wordText, box, scaleX, scaleY)
+                    }
+                } else {
+                    val box = line.boundingBox ?: continue
+                    val lineText = line.text
+                    if (lineText.isBlank()) continue
+                    drawAlignedTextBox(canvas, textPaint, lineText, box, scaleX, scaleY)
+                }
             }
         }
 
         document.finishPage(page)
+    }
+
+    private fun drawAlignedTextBox(
+        canvas: Canvas,
+        paint: Paint,
+        text: String,
+        box: Rect,
+        scaleX: Float,
+        scaleY: Float
+    ) {
+        val left = box.left * scaleX
+        val top = box.top * scaleY
+        val right = box.right * scaleX
+        val bottom = box.bottom * scaleY
+
+        val boxHeight = (bottom - top).coerceAtLeast(3f)
+        val boxWidth = (right - left).coerceAtLeast(3f)
+
+        paint.textScaleX = 1f
+        paint.textSize = (boxHeight * 0.85f).coerceAtLeast(2f)
+
+        val metrics = paint.fontMetrics
+        val glyphHeight = (metrics.descent - metrics.ascent).coerceAtLeast(1f)
+        if (glyphHeight > boxHeight * 1.15f) {
+            paint.textSize = (paint.textSize * ((boxHeight * 1.05f) / glyphHeight)).coerceAtLeast(2f)
+        }
+
+        val updatedMetrics = paint.fontMetrics
+        val baselineY = top - updatedMetrics.ascent + ((boxHeight - (updatedMetrics.descent - updatedMetrics.ascent)) * 0.5f)
+
+        val measuredWidth = paint.measureText(text).coerceAtLeast(1f)
+        paint.textScaleX = (boxWidth / measuredWidth).coerceIn(0.35f, 2.5f)
+
+        canvas.drawText(text, left, baselineY, paint)
     }
 
     private fun savePdfToDownloads(pdfFile: File, fileName: String): Uri? {
