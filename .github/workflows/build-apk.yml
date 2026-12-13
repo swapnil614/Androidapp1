@@ -15,12 +15,14 @@ jobs:
           java-version: '17'
       - name: Setup Android SDK
         run: |
+          set -e
           export ANDROID_HOME="$HOME/android-sdk"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           mkdir -p "$ANDROID_HOME/cmdline-tools"
           curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
           unzip -q /tmp/cmdtools.zip -d /tmp/cmdtools-extracted
           mv /tmp/cmdtools-extracted/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
             "platform-tools" "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
@@ -28,6 +30,7 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" > local.properties
       - name: Build Debug APK
         run: |
+          set -e
           if [ ! -f ./gradlew ]; then
             curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.11.1-bin.zip
             unzip -q /tmp/gradle.zip -d /opt/gradle
